@@ -256,6 +256,13 @@ class EdgeTTSEntity(TextToSpeechEntity):
             ) from exc
         end_time = time.perf_counter()
         elapsed_time = (end_time - start_time) * 1000
+        _LOGGER.info(
+            "Edge TTS synthesized voice=%s chars=%d bytes=%d elapsed_ms=%.0f",
+            voice,
+            len(message),
+            len(mp3),
+            elapsed_time,
+        )
         _LOGGER.debug("load tts elapsed_time: %sms", elapsed_time)
         trace = _synthesis_trace(
             status="ok",
