@@ -433,11 +433,11 @@ class EdgeTTSEntity(TextToSpeechEntity):
             "、",
         ]
         buffer = ""
-        count = 0
+        clause_mins = (8, 18, 32)
+        clause_idx = 0
         async for message in request.message_gen:
-            _LOGGER.debug("Streaming tts sentence: message_chars=%d", len(message))
-            count += 1
-            min_len = 2**count * 10
+            _LOGGER.debug("Streaming tts chunk: message_chars=%d", len(message))
+            min_len = clause_mins[min(clause_idx, len(clause_mins) - 1)]
             for char in message:
                 buffer += char
                 msg = buffer.strip()
@@ -445,6 +445,8 @@ class EdgeTTSEntity(TextToSpeechEntity):
                     continue
                 if char in separators or buffer[-2:] in separators:
                     buffer = ""
+                    clause_idx += 1
+                    min_len = clause_mins[min(clause_idx, len(clause_mins) - 1)]
                     yield await self.async_process_tts_audio(
                         msg, request.language, request.options
                     )

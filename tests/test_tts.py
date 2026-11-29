@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import edge_tts
 import pytest
-from homeassistant.components.tts import Voice
+from homeassistant.components.tts import TTSAudioRequest, Voice
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
@@ -258,4 +258,34 @@ async def test_offline_fallback_mp3_on_network_error(
     assert trace["fallback_used"] is True
     assert trace["fallback_clip"] == "clarify.mp3"
     assert "你要控制哪个灯？" not in str(trace)
+
+
+async def test_stream_tts_audio_splits_small_cjk_deltas_incrementally(
+    hass: HomeAssistant,
+) -> None:
+    """Small token deltas split on CJK punctuation starting at >=8 chars without exponential runaway."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.add_to_hass(hass)
+    entity = EdgeTTSEntity(hass, entry)
+
+    async def _token_gen():
+        for chunk in ("我已经帮你", "打开客厅灯，", "当前室温为", "二十四度，", "空气质量很好。"):
+            yield chunk
+
+    spoken: list[str] = []
+
+    with patch("custom_components.edge_tts.tts.edge_tts.Communicate") as communicate:
+        def _fake_comm(msg, **_kw):
+            spoken.append(msg)
+            m = communicate.return_value
+            m.stream_sync.return_value = [{"type": "audio", "data": msg.encode("utf-8")}]
+            return m
+
+        communicate.side_effect = _fake_comm
+        resp = await entity.async_stream_tts_audio(TTSAudioRequest("zh-CN", {}, _token_gen()))
+        chunks = [audio async for audio in resp.data_gen]
+
+    assert spoken == ["我已经帮你打开客厅灯，", "当前室温为二十四度，空气质量很好。"]
+    assert len(chunks) == 2
+
 
