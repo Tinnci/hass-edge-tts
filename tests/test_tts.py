@@ -209,3 +209,53 @@ async def test_async_get_supported_voices_unknown_returns_none(
     await async_get_voice_catalog(hass)
 
     assert entity.async_get_supported_voices("xx-XX") is None
+
+
+async def test_short_phrase_ram_cache_hit_skips_network(hass: HomeAssistant) -> None:
+    """Repeated short phrases hit bounded RAM LRU cache without calling edge_tts again."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.add_to_hass(hass)
+    entity = EdgeTTSEntity(hass, entry)
+
+    with patch("custom_components.edge_tts.tts.edge_tts.Communicate") as communicate:
+        communicate.return_value.stream_sync.return_value = [{"type": "audio", "data": b"MP3OK"}]
+        fmt1, d1 = await entity.async_get_tts_audio("好的，已打开", "zh-CN", {})
+        fmt2, d2 = await entity.async_get_tts_audio("好的，已打开", "zh-CN", {})
+
+    assert fmt1 == fmt2 == "mp3"
+    assert d1 == d2 == b"MP3OK"
+    communicate.assert_called_once()
+    trace = hass.data[DOMAIN][DATA_LAST_SYNTHESIS_TRACE]
+    assert trace["cache_hit"] is True
+    assert trace["status"] == "ok"
+
+
+async def test_offline_fallback_mp3_on_network_error(
+    hass: HomeAssistant, tmp_path, monkeypatch
+) -> None:
+    """Network or NoAudioReceived errors serve pre-rendered offline MP3 clips when present."""
+    fb_dir = tmp_path / "tts_fallback"
+    fb_dir.mkdir()
+    (fb_dir / "done.mp3").write_bytes(b"OFFLINE_DONE_MP3")
+    (fb_dir / "clarify.mp3").write_bytes(b"OFFLINE_CLARIFY_MP3")
+    (fb_dir / "tts_failed.mp3").write_bytes(b"OFFLINE_FAIL_MP3")
+    monkeypatch.setenv("EDGE_TTS_FALLBACK_DIR", str(fb_dir))
+
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.add_to_hass(hass)
+    entity = EdgeTTSEntity(hass, entry)
+
+    with patch("custom_components.edge_tts.tts.edge_tts.Communicate") as communicate:
+        communicate.return_value.stream_sync.side_effect = TimeoutError("wan timeout")
+        fmt1, audio1 = await entity.async_get_tts_audio("好的", "zh-CN", {})
+        fmt2, audio2 = await entity.async_get_tts_audio("你要控制哪个灯？", "zh-CN", {})
+
+    assert fmt1 == fmt2 == "mp3"
+    assert audio1 == b"OFFLINE_DONE_MP3"
+    assert audio2 == b"OFFLINE_CLARIFY_MP3"
+    trace = hass.data[DOMAIN][DATA_LAST_SYNTHESIS_TRACE]
+    assert trace["status"] == "fallback"
+    assert trace["fallback_used"] is True
+    assert trace["fallback_clip"] == "clarify.mp3"
+    assert "你要控制哪个灯？" not in str(trace)
+

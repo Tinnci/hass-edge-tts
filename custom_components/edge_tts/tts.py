@@ -2,10 +2,17 @@
 
 import contextlib
 import datetime as dt
+import hashlib
 import logging
+import os
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
+from pathlib import Path
 from typing import Any
+
+import aiohttp
 
 from homeassistant.components.tts import (
     CONF_LANG,
@@ -51,6 +58,42 @@ SUPPORTED_LANGUAGES = {
 
 # Style options removed by Microsoft; warn if anyone still passes them.
 _STYLE_OPTIONS = ("style", "styledegree", "role")
+_LRU_CACHE_MAX_ENTRIES = 64
+_LRU_CACHE_MAX_CHARS = 32
+_DEFAULT_FALLBACK_DIR = "/config/tts_fallback"
+_CLARIFY_HINTS = ("哪", "哪个", "哪一", "请确认", "确认", "还是", "which", "clarify", "specify")
+_DONE_HINTS = ("好的", "已", "完成", "ok", "okay", "done", "turned", "set")
+
+
+def _pick_fallback_clip_name(message: str) -> str:
+    low = message.strip().lower()
+    if any(tok in low for tok in _CLARIFY_HINTS) or "?" in low or "？" in low:
+        return "clarify.mp3"
+    if len(low) <= 18 and any(tok in low for tok in _DONE_HINTS):
+        return "done.mp3"
+    if any(tok in low for tok in _DONE_HINTS):
+        return "confirmation.mp3"
+    return "tts_failed.mp3"
+
+
+def _load_offline_fallback_mp3(message: str) -> tuple[bytes, str] | None:
+    raw_dir = os.environ.get("EDGE_TTS_FALLBACK_DIR", _DEFAULT_FALLBACK_DIR).strip()
+    if not raw_dir:
+        return None
+    base_dir = Path(raw_dir)
+    if not base_dir.is_dir():
+        return None
+    preferred = _pick_fallback_clip_name(message)
+    for name in (preferred, "done.mp3", "confirmation.mp3", "tts_failed.mp3"):
+        candidate = base_dir / name
+        if candidate.is_file():
+            try:
+                data = candidate.read_bytes()
+            except OSError:
+                continue
+            if data:
+                return data, name
+    return None
 
 
 class _SynthesisError(HomeAssistantError):
@@ -111,6 +154,8 @@ class EdgeTTSEntity(TextToSpeechEntity):
             "entry_type": DeviceEntryType.SERVICE,
         }
         self._attr_extra_state_attributes = {}
+        self._phrase_cache: OrderedDict[tuple[str, str, str, str, str], bytes] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     async def async_added_to_hass(self) -> None:
         domain_data = self.hass.data.setdefault(DOMAIN, {})
@@ -207,6 +252,39 @@ class EdgeTTSEntity(TextToSpeechEntity):
                 )
                 break
 
+        start_time = time.perf_counter()
+        cache_key: tuple[str, str, str, str, str] | None = None
+        if 0 < len(message) <= _LRU_CACHE_MAX_CHARS:
+            digest = hashlib.sha256(message.encode("utf-8")).hexdigest()[:16]
+            cache_key = (voice, pitch, rate, volume, digest)
+            with self._cache_lock:
+                cached = self._phrase_cache.get(cache_key)
+                if cached is not None:
+                    self._phrase_cache.move_to_end(cache_key)
+                    trace = _synthesis_trace(
+                        status="ok",
+                        started_at=start_time,
+                        message=message,
+                        language=lang,
+                        requested_language=language,
+                        voice=voice,
+                        pitch=pitch,
+                        rate=rate,
+                        volume=volume,
+                        audio_bytes=len(cached),
+                        audio_chunks=1,
+                        metadata_chunks=0,
+                        cache_hit=True,
+                    )
+                    _LOGGER.info(
+                        "Edge TTS RAM cache hit voice=%s chars=%d bytes=%d elapsed_ms=%.0f",
+                        voice,
+                        len(message),
+                        len(cached),
+                        trace["elapsed_ms"],
+                    )
+                    return cached, trace
+
         _LOGGER.debug(
             "%s synthesis request: message_chars=%d options=%s",
             self.name,
@@ -214,7 +292,6 @@ class EdgeTTSEntity(TextToSpeechEntity):
             opt,
         )
         mp3 = b""
-        start_time = time.perf_counter()
         audio_chunks = 0
         metadata_chunks = 0
         tts = edge_tts.Communicate(
@@ -232,7 +309,41 @@ class EdgeTTSEntity(TextToSpeechEntity):
                 else:
                     metadata_chunks += 1
                     _LOGGER.debug("Edge TTS metadata: %s", chunk)
-        except edge_tts.exceptions.NoAudioReceived as exc:
+        except (
+            edge_tts.exceptions.NoAudioReceived,
+            aiohttp.ClientError,
+            TimeoutError,
+            OSError,
+        ) as exc:
+            fallback = _load_offline_fallback_mp3(message)
+            if fallback is not None:
+                fb_bytes, fb_name = fallback
+                trace = _synthesis_trace(
+                    status="fallback",
+                    started_at=start_time,
+                    message=message,
+                    language=lang,
+                    requested_language=language,
+                    voice=voice,
+                    pitch=pitch,
+                    rate=rate,
+                    volume=volume,
+                    audio_bytes=len(fb_bytes),
+                    audio_chunks=1,
+                    metadata_chunks=metadata_chunks,
+                    error_type=type(exc).__name__,
+                    error_phase="stream",
+                    fallback_used=True,
+                    fallback_clip=fb_name,
+                )
+                _LOGGER.warning(
+                    "Edge TTS failed (%s) for text length %d; serving offline fallback clip=%s bytes=%d",
+                    type(exc).__name__,
+                    len(message),
+                    fb_name,
+                    len(fb_bytes),
+                )
+                return fb_bytes, trace
             trace = _synthesis_trace(
                 status="error",
                 started_at=start_time,
@@ -249,11 +360,19 @@ class EdgeTTSEntity(TextToSpeechEntity):
                 error_type=type(exc).__name__,
                 error_phase="stream",
             )
-            _LOGGER.warning("No audio received for text length %d", len(message))
+            _LOGGER.warning("No audio received for text length %d (%s)", len(message), type(exc).__name__)
             raise _SynthesisError(
                 f"{self.name}: No audio received",
                 trace,
             ) from exc
+
+        if cache_key is not None and mp3:
+            with self._cache_lock:
+                self._phrase_cache[cache_key] = mp3
+                self._phrase_cache.move_to_end(cache_key)
+                while len(self._phrase_cache) > _LRU_CACHE_MAX_ENTRIES:
+                    self._phrase_cache.popitem(last=False)
+
         end_time = time.perf_counter()
         elapsed_time = (end_time - start_time) * 1000
         _LOGGER.info(
@@ -351,6 +470,9 @@ def _synthesis_trace(  # noqa: PLR0913 - trace fields mirror the public diagnost
     metadata_chunks: int,
     error_type: str = "",
     error_phase: str = "",
+    cache_hit: bool = False,
+    fallback_used: bool = False,
+    fallback_clip: str = "",
 ) -> dict[str, Any]:
     """Return a bounded TTS synthesis trace without retaining spoken text."""
     elapsed_ms = round((time.perf_counter() - started_at) * 1000)
@@ -373,9 +495,13 @@ def _synthesis_trace(  # noqa: PLR0913 - trace fields mirror the public diagnost
         "audio_chunks": audio_chunks,
         "metadata_chunks": metadata_chunks,
         "elapsed_ms": elapsed_ms,
+        "cache_hit": cache_hit,
+        "fallback_used": fallback_used,
     }
     if error_type:
         trace["error_type"] = error_type
     if error_phase:
         trace["error_phase"] = error_phase
+    if fallback_clip:
+        trace["fallback_clip"] = fallback_clip
     return trace
