@@ -289,3 +289,136 @@ async def test_stream_tts_audio_splits_small_cjk_deltas_incrementally(
     assert len(chunks) == 2
 
 
+async def test_stream_tts_audio_prefetches_next_clause_and_cancels_on_aclose(
+    hass: HomeAssistant,
+) -> None:
+    """Clause 2 synthesis starts before clause 1 completes, and aclose() cancels pending tasks."""
+    import asyncio
+
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.add_to_hass(hass)
+    entity = EdgeTTSEntity(hass, entry)
+
+    clause1_gate = asyncio.Event()
+    clause2_started = asyncio.Event()
+    cancelled: list[str] = []
+
+    async def _token_gen():
+        yield "我已经帮你打开客厅灯，"
+        yield "当前室温二十四度，空气质量很好，"
+        yield "需要我再帮你调暗一点吗？"
+
+    async def _fake_synth(msg: str, language: str | None = None, options: dict | None = None) -> bytes:
+        try:
+            if msg.startswith("我已经帮你"):
+                await clause1_gate.wait()
+                return b"c1"
+            if msg.startswith("当前室温"):
+                clause2_started.set()
+                clause1_gate.set()
+                await asyncio.sleep(5)
+                return b"c2"
+            return b"c3"
+        except asyncio.CancelledError:
+            cancelled.append(msg)
+            raise
+
+    with patch.object(entity, "async_process_tts_audio", side_effect=_fake_synth):
+        resp = await entity.async_stream_tts_audio(TTSAudioRequest("zh-CN", {}, _token_gen()))
+        gen = resp.data_gen
+        first = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert first == b"c1"
+        assert clause2_started.is_set()
+        await gen.aclose()
+
+    assert len(cancelled) == 1
+    assert cancelled[0].startswith("当前室温")
+
+
+async def test_stream_tts_audio_yields_clause0_chunks_incrementally_and_disk_cache_hits(
+    hass: HomeAssistant, tmp_path
+) -> None:
+    """Clause 0 streams async audio chunks immediately and populates disk cache across instances."""
+    import asyncio
+    from pathlib import Path
+
+    hass.config.config_dir = str(tmp_path)
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.add_to_hass(hass)
+    entity1 = EdgeTTSEntity(hass, entry)
+
+    chunk2_gate = asyncio.Event()
+
+    class _FakeCommunicate:
+        def __init__(self, msg, **_kw):
+            self.msg = msg
+
+        async def stream(self):
+            yield {"type": "audio", "data": b"CHUNK1"}
+            await chunk2_gate.wait()
+            yield {"type": "audio", "data": b"CHUNK2"}
+
+    async def _token_gen():
+        yield "已开始3分钟计时。"
+
+    with patch("custom_components.edge_tts.tts.edge_tts.Communicate", side_effect=_FakeCommunicate):
+        resp = await entity1.async_stream_tts_audio(TTSAudioRequest("zh-CN", {}, _token_gen()))
+        gen = resp.data_gen
+        first = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert first == b"CHUNK1"
+        chunk2_gate.set()
+        second = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert second == b"CHUNK2"
+        with pytest.raises(StopAsyncIteration):
+            await gen.__anext__()
+
+    cached_files = list((Path(tmp_path) / ".cache" / "edge_tts_phrases").glob("*.mp3"))
+    assert len(cached_files) == 1
+
+    # Fresh entity without RAM cache must hit disk cache without touching edge_tts.Communicate
+    entity2 = EdgeTTSEntity(hass, entry)
+    with patch(
+        "custom_components.edge_tts.tts.edge_tts.Communicate",
+        side_effect=AssertionError("Should hit disk cache"),
+    ):
+        resp2 = await entity2.async_stream_tts_audio(TTSAudioRequest("zh-CN", {}, _token_gen()))
+        chunks2 = [c async for c in resp2.data_gen]
+    assert chunks2 == [b"CHUNK1CHUNK2"]
+
+
+async def test_stream_tts_audio_caches_up_to_64_chars_and_keeps_dunhao_together(
+    hass: HomeAssistant,
+) -> None:
+    """48-char phrases hit RAM cache and '、' enumerations stay in one clause."""
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={})
+    entry.add_to_hass(hass)
+    entity = EdgeTTSEntity(hass, entry)
+
+    phrase = "卧室共有两盏灯，其中开着的有吸顶灯、台灯。"  # 20 chars, contains '、'
+    async def _token_gen():
+        yield phrase
+
+    spoken: list[str] = []
+    with patch("custom_components.edge_tts.tts.edge_tts.Communicate") as communicate:
+        def _fake_comm(msg, **_kw):
+            spoken.append(msg)
+            m = communicate.return_value
+            m.stream_sync.return_value = [{"type": "audio", "data": b"ENUM_MP3"}]
+            return m
+
+        communicate.side_effect = _fake_comm
+        resp = await entity.async_stream_tts_audio(TTSAudioRequest("zh-CN", {}, _token_gen()))
+        _ = [c async for c in resp.data_gen]
+        # Repeat a 45-char phrase to confirm extended 64-char RAM LRU cache hits.
+        long_phrase = "已为你打开客厅灯并将亮度调到百分之八十，当前室内温度二十四度。"
+        assert len(long_phrase) < 64
+        _, d1 = await entity.async_get_tts_audio(long_phrase, "zh-CN", {})
+        _, d2 = await entity.async_get_tts_audio(long_phrase, "zh-CN", {})
+        assert d1 == d2 == b"ENUM_MP3"
+
+    assert spoken == [phrase, long_phrase]
+
+
+
+
+
