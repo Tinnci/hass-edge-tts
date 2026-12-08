@@ -666,7 +666,9 @@ class EdgeTTSEntity(TextToSpeechEntity):
             OSError,
         ) as exc:
             if not chunks:
-                fallback = _load_offline_fallback_mp3(message)
+                fallback = await self.hass.async_add_executor_job(
+                    _load_offline_fallback_mp3, message
+                )
                 if fallback is not None:
                     fb_bytes, fb_name = fallback
                     trace = _synthesis_trace(
